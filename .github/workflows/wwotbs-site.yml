@@ -1,0 +1,146 @@
+name: WWOTBS Site
+
+# 1) Unpack: when wwotbs-site.zip is uploaded to the repo, this unzips it into the
+#    repo and deletes the zip, so you can upload the whole site from a phone.
+#    It never replaces news editions or Cloudflare settings already in the repo.
+# 2) Homepage guard: if public/index.html is ever blank or cut off, this puts back the
+#    last good version from GitHub's history. Adding this file to main runs it once.
+# 3) Daily News: every morning it builds the WWOTBS Daily News (Top 10 hook cards
+#    included) and commits it. Cloudflare redeploys wwotbs.com from GitHub by itself.
+#    It tries at 5:17, 8:17 and 11:17 a.m. Eastern. Once today's edition is up,
+#    the later tries stop right away, so you only pay for one edition a day.
+#    Run it by hand any time from the Actions tab ("Run workflow").
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wwotbs-site.zip"
+      - "public/index.html"
+      - ".github/workflows/wwotbs-site.yml"
+  schedule:
+    - cron: "17 10 * * *"   # 5:17 a.m. Eastern (6:17 a.m. in summer)
+    - cron: "17 13 * * *"   # backup try, 8:17 a.m. Eastern
+    - cron: "17 16 * * *"   # backup try, 11:17 a.m. Eastern
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wwotbs-site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Unzip the site into the repo (only if a zip was uploaded)
+        run: |
+          test -f wwotbs-site.zip || { echo "No wwotbs-site.zip. Skipping."; exit 0; }
+          unzip -o -q wwotbs-site.zip -x ".github/*" "public/news/*" "wrangler.*"
+          unzip -n -q wwotbs-site.zip "public/news/*" || true
+          unzip -n -q wwotbs-site.zip "wrangler.*" || true
+          git rm -q --cached wwotbs-site.zip
+          rm -f wwotbs-site.zip
+          git add -A
+
+      - name: Homepage guard
+        run: |
+          PAGE=public/index.html
+          good() { [ "$(wc -c < "$1")" -ge 50000 ] && grep -qi "<title" "$1" && grep -qi "</html>" "$1"; }
+          if [ -f "$PAGE" ] && good "$PAGE"; then
+            echo "Homepage looks healthy."
+          else
+            echo "::warning::The homepage is blank or cut off. Looking for the last good version."
+            FOUND=""
+            for c in $(git log --format=%H -- "$PAGE"); do
+              if git show "$c:$PAGE" > /tmp/page.html 2>/dev/null && good /tmp/page.html; then FOUND=$c; break; fi
+            done
+            if [ -z "$FOUND" ]; then
+              echo "::error::No good homepage in the history. Upload index.html to the public folder."
+              exit 1
+            fi
+            mkdir -p public
+            cp /tmp/page.html "$PAGE"
+            git add "$PAGE"
+            echo "Restored the homepage from $FOUND ($(git log -1 --format='%ad, %s' "$FOUND"))."
+          fi
+
+      - name: Save changes
+        run: |
+          if git diff --cached --quiet; then echo "Nothing to save."; exit 0; fi
+          git config user.name "WWOTBS Site Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git commit -q -m "Site update: unpack or homepage restore"
+          git pull --rebase --autostash
+          git push
+
+  update-news:
+    needs: site
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      FTP_SERVER: ${{ secrets.FTP_SERVER }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Decide whether to build today
+        id: plan
+        run: |
+          TODAY=$(TZ=America/New_York date +%F)
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::warning::Add the ANTHROPIC_API_KEY secret (Settings > Secrets and variables > Actions) to turn on daily news."
+            echo "build=no" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$(node -p 'JSON.parse(require("fs").readFileSync("public/news/latest.json","utf8")).date' 2>/dev/null)" = "$TODAY" ]; then
+            echo "Today's edition ($TODAY) is already up. Nothing to do."
+            echo "build=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building the edition for $TODAY."
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.plan.outputs.build == 'yes'
+        with:
+          node-version: 20
+
+      - name: Build today's edition
+        if: steps.plan.outputs.build == 'yes'
+        env:
+          NEWS_MODEL: ${{ vars.NEWS_MODEL }}
+        run: node scripts/update-news.mjs
+
+      - name: Commit and push
+        if: steps.plan.outputs.build == 'yes'
+        run: |
+          git config user.name "WWOTBS News Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add public/news
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Daily News: $(TZ=America/New_York date +%F)"
+            git pull --rebase --autostash
+            git push
+          fi
+
+      - name: Upload news folder by FTP (only if FTP secrets are set)
+        if: steps.plan.outputs.build == 'yes' && env.FTP_SERVER != ''
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ftps
+          local-dir: ./public/news/
+          server-dir: ${{ secrets.FTP_NEWS_DIR }}
